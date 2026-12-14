@@ -31,10 +31,15 @@ MIN_UNIQUE_WORDS = 30  # measured: real meetings 252-1368 unique words, blips 4-
 logger = logging.getLogger("watcher")
 
 
-def notify(message: str, subtitle: str = "", open_path: str = "") -> None:
+def notify(message: str, subtitle: str = "", open_path: str = "", alert: str = "") -> None:
     """Notification via terminal-notifier (own app identity — allow it in
     Focus/DND to see banners during meetings; click opens the recordings
-    folder). Falls back to osascript if terminal-notifier is missing."""
+    folder). Falls back to osascript if terminal-notifier is missing.
+
+    alert: detail text; when set the failure is ALSO emailed (email_alert),
+    because a banner during a call is easy to miss and a lost meeting is not."""
+    if alert and not email_alert(message, alert):
+        message = "[email de alerta falhou, veja meeting-watcher.log] " + message
     cmd = ["terminal-notifier", "-title", "Gravador de Reunião",
            "-message", message, "-sound", "default"]
     if subtitle:
@@ -51,14 +56,39 @@ def notify(message: str, subtitle: str = "", open_path: str = "") -> None:
         )
 
 
-def transcribe(wav_path: str) -> str | None:
+def email_alert(subject: str, body: str) -> bool:
+    """Failure alert by email (same headless Claude + ms365 path as the ata).
+    A lost meeting must never be silent: the banner alone is easy to miss."""
+    prompt = (f"Envie um email via mcp__ms365__send-mail para {EMAIL_TO}, "
+              f"assunto \"[ALERTA gravador] {subject}\", corpo HTML com o texto abaixo "
+              f"(paragrafos em <p>). Responda apenas OK.\n\n{body}")
+    try:
+        result = subprocess.run(
+            [CLAUDE_BIN, "-p", prompt, "--allowedTools", "mcp__ms365__send-mail"],
+            capture_output=True, text=True, timeout=300, cwd="/Users/arthurvaz",
+            env={**os.environ, "PATH": os.environ.get("PATH", "") + ":/Users/arthurvaz/.local/bin"},
+        )
+    except subprocess.TimeoutExpired:
+        logger.exception("alert email timed out: %s", subject)
+        return False
+    logger.info("alert email (rc=%d): %s", result.returncode, subject)
+    return result.returncode == 0
+
+
+def transcribe(wav_path: str, robust: bool = False) -> str | None:
     """Transcribe locally in a subprocess (frees the ~1.5 GB model RAM on exit;
-    no MCP tool timeout). Returns transcript path or None."""
+    no MCP tool timeout). Returns transcript path or None.
+
+    robust: condition_on_previous_text=False, the standard cure for Whisper's
+    repetition loop (one phrase repeated for the whole meeting). Slower and
+    choppier, so it is only the retry when the first pass looks empty.
+    """
     transcript_path = wav_path.rsplit(".", 1)[0] + "_transcript.txt"
     code = (
         "import mlx_whisper, sys\n"
         "r = mlx_whisper.transcribe(sys.argv[1], "
-        "path_or_hf_repo='mlx-community/whisper-large-v3-turbo', language='pt')\n"
+        "path_or_hf_repo='mlx-community/whisper-large-v3-turbo', language='pt', "
+        f"condition_on_previous_text={not robust})\n"
         "lines = [f\"[{int(s['start']//60):02d}:{int(s['start']%60):02d}] "
         "{s['text'].strip()}\" for s in r['segments']]\n"
         "open(sys.argv[2], 'w', encoding='utf-8').write('\\n'.join(lines))\n"
@@ -174,31 +204,67 @@ def tap_was_silent(st: dict) -> bool:
     return st.get("capture") == "tap" and (st.get("tap_peak") or 0) < TAP_SILENT_PEAK
 
 
-def process_recording(wav_path: str, seconds: float, tap_silent: bool = False) -> None:
-    """Post-meeting pipeline: transcribe -> delete audio -> ata + email.
+# ponytail: peak threshold, not VAD. Speech peaks 0.3-0.9; Teams ICE blips (no
+# call audio) sit near 0. Upgrade to RMS/VAD if ringtones start keeping audio.
+CALL_AUDIBLE_PEAK = 0.05
+NO_SPEECH_KEPT_MESSAGE = ("Reunião com áudio mas transcrição vazia — áudio "
+                          "mantido em ~/Recordings, peça a ata no Claude")
+
+
+def call_had_audio(st: dict) -> bool:
+    """The call side carried real sound, so an empty transcript is a Whisper
+    failure, not a phantom call. BlackHole reports no peak: unknown counts as
+    audible, because losing a meeting costs more than one extra notification."""
+    if st.get("capture") != "tap":
+        return True
+    return (st.get("tap_peak") or 0) >= CALL_AUDIBLE_PEAK
+
+
+def process_recording(wav_path: str, seconds: float, tap_silent: bool = False,
+                      had_audio: bool = False) -> None:
+    """Post-meeting pipeline: transcribe -> speech check -> delete audio -> ata + email.
 
     tap_silent: the call side was not captured; the mic-only ata is still
     produced, but the user is warned to fix the System Audio permission.
+    had_audio: the call side carried sound (call_had_audio). An empty transcript
+    then means Whisper failed: retry once robustly, and if it is still empty
+    KEEP the audio and transcript instead of discarding (2026-12-14: a 35 min
+    Vivo meeting, peak 0.81, was transcribed as 'no speech' and lost).
     """
     transcript_path = transcribe(wav_path)
     if not transcript_path:
         notify("Falha na transcrição — áudio mantido em ~/Recordings",
-               open_path=str(recorder.RECORDINGS_DIR))
+              alert=f"A transcrição falhou. O áudio foi mantido em {wav_path}. "
+              "Peça a ata no Claude (/ops:assistente).", open_path=str(recorder.RECORDINGS_DIR))
         return
-    os.unlink(wav_path)  # transcript is the artifact; meeting audio is sensitive
-    logger.info("transcribed -> %s (audio deleted)", transcript_path)
+    if had_audio and not has_speech(transcript_path):
+        logger.warning("no speech in %s despite call audio — retrying robust", transcript_path)
+        transcript_path = transcribe(wav_path, robust=True) or transcript_path
+        if not has_speech(transcript_path):
+            logger.error("no speech in %s despite call audio — audio KEPT: %s",
+                         transcript_path, wav_path)
+            notify(NO_SPEECH_KEPT_MESSAGE,
+                  alert=f"Reunião de {seconds / 60:.0f} min com áudio da call, mas a transcrição "
+                  f"saiu vazia mesmo após retry. Áudio mantido: {wav_path}. "
+                  f"Transcript: {transcript_path}. Peça a ata no Claude (/ops:assistente).", open_path=str(recorder.RECORDINGS_DIR))
+            return
     if tap_silent:
         # Before the speech check: in a listen-only meeting the missing call audio
         # is exactly why there is no speech, so the discard below must not hide it.
         logger.error("process tap captured no call audio (only the mic) for %s", wav_path)
-        notify(TAP_SILENT_MESSAGE, open_path=str(recorder.RECORDINGS_DIR))
+        notify(TAP_SILENT_MESSAGE,
+              alert="O lado da call não foi capturado (só o microfone). Confira a permissão "
+              "Gravação de Áudio do Sistema do python3.11.", open_path=str(recorder.RECORDINGS_DIR))
     if not has_speech(transcript_path):
         # Teams opens the same media sockets when merely gathering ICE candidates
         # (pre-join, ringing, device test), so the recorder cannot tell those from
         # a real call. Silence is the only honest proof: drop it, no ata, no email.
         logger.info("no speech in %s — discarded", transcript_path)
         os.unlink(transcript_path)
+        os.unlink(wav_path)
         return
+    os.unlink(wav_path)  # transcript is the artifact; meeting audio is sensitive
+    logger.info("speech confirmed in %s (audio deleted)", transcript_path)
     ata_path = generate_ata(transcript_path, Path(wav_path).name, seconds / 60)
     if ata_path:
         try:
@@ -211,8 +277,8 @@ def process_recording(wav_path: str, seconds: float, tap_silent: bool = False) -
                subtitle=EMAIL_TO, open_path=ATAS_DIR)
     else:
         notify("Transcrição pronta, mas a ata/email falhou — peça a ata no Claude",
-               subtitle=Path(transcript_path).name,
-               open_path=str(recorder.RECORDINGS_DIR))
+              alert=f"A ata não foi gerada. Transcript salvo em {transcript_path}. "
+              "Peça a ata no Claude (/ops:assistente).", open_path=str(recorder.RECORDINGS_DIR))
 
 
 def main() -> None:
@@ -234,7 +300,8 @@ def main() -> None:
                 error = rec.start()
                 if error:
                     logger.error("could not start recording: %s", error)
-                    notify(f"Erro ao gravar reunião: {error[:80]}")
+                    notify(f"Erro ao gravar reunião: {error[:80]}",
+                          alert=f"Não foi possível iniciar a gravação: {error}")
                     time.sleep(60)  # don't spam on persistent config errors
                     continue
                 logger.info("recording started: %s", rec.wav_path)
@@ -247,13 +314,15 @@ def main() -> None:
                     # ponytail: pipeline inline — watcher pausa o polling durante
                     # transcricao/ata (reunioes simultaneas nao existem p/ 1 pessoa)
                     process_recording(str(rec.wav_path), st["seconds"],
-                                      tap_silent=tap_was_silent(st))
+                                      tap_silent=tap_was_silent(st),
+                                      had_audio=call_had_audio(st))
                 elif st["state"] == "done":
                     # blip/entrada-e-saida: sem conteudo de reuniao — descartar quieto
                     logger.info("short recording (%.0fs) discarded", st["seconds"])
                     os.unlink(rec.wav_path)
                 elif st["state"] == "error":
-                    notify(f"Gravação falhou: {(st['error'] or '')[:80]}")
+                    notify(f"Gravação falhou: {(st['error'] or '')[:80]}",
+                          alert=f"A gravação da reunião falhou: {st['error']}. Status: {st}")
         except Exception:
             logger.exception("watcher loop error")
             time.sleep(60)
